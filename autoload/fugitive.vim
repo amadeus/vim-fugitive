@@ -2636,7 +2636,7 @@ function! s:AddFileSection(to, stat, label, files) abort
   if empty(a:files)
     return
   endif
-  let was_expanded = get(b:, 'fugitive_collapse') ? {} : get(get(b:, 'fugitive_expanded', {}), a:label, {})
+  let was_expanded = get(a:to.expanded, a:label, {})
   call extend(a:to.lines, ['', a:label . ' (' . len(a:files) . ')'])
   let lines = map(copy(a:files), 'v:val.status . " " . v:val.filename')
   if empty(was_expanded)
@@ -2958,11 +2958,13 @@ function! s:StatusRefs(stat) abort
   endfor
 endfunction
 
-function! s:StatusRender() abort
-  let stat = b:fugitive_loading
+function! s:StatusRender(...) abort
+  let stat = a:0 ? a:1 : b:fugitive_loading
+  let cache = s:status_cache[stat.key]
   let dir = stat.git_dir
   let config = stat.config
-  try
+  let cached = has_key(stat, 'lines')
+  if !cached
     if isdirectory(fugitive#Find('.git/rebase-merge/', dir))
       let rebasing_dir = fugitive#Find('.git/rebase-merge/', dir)
     elseif isdirectory(fugitive#Find('.git/rebase-apply/', dir))
@@ -3013,8 +3015,9 @@ function! s:StatusRender() abort
       call add(sequencing, {'type': 'Rebase', 'status': action, 'commit': stat.pick_head.stdout[0], 'subject': merge_msg})
     endif
 
+    let expanded = stat.bufnr ? get(b:, 'fugitive_expanded', {}) : get(get(cache, 'status', {}), 'expanded', {})
     let stat.expanded = {'Staged': {}, 'Unstaged': {}}
-    let to = {'lines': []}
+    let to = {'lines': [], 'expanded': stat.bufnr && get(b:, 'fugitive_collapse') ? {} : expanded}
     call s:AddHeader(to, 'Head', stat.head)
     call s:AddHeader(to, stat.pull_type, stat.pull_short)
     if stat.show_push
@@ -3050,18 +3053,36 @@ function! s:StatusRender() abort
     call s:AddLogSection(to, 'Unpulled from ' . stat.push_short, stat.unpulled_push)
     call s:AddLogSection(to, 'Unpulled from ' . stat.pull_short, stat.unpulled_pull)
 
+    let stat.lines = to.lines
+    if !has_key(cache, 'status') || reltimefloat(reltime(cache.status.reltime, stat.reltime)) >= 0
+      let cache.status = copy(stat)
+      let cache.status.expanded = deepcopy(stat.expanded)
+    endif
+  endif
+  if !stat.bufnr
+    return
+  endif
+
+  let moved = 0
+  try
     if exists('b:fugitive_status')
       let view = winsaveview()
       let info = s:StageInfo(view.lnum)
+      let moved = has_key(b:fugitive_status, 'cached_cursor') &&
+            \ b:fugitive_status.cached_cursor !=# getpos('.')[1:2]
       if get(b:, 'fugitive_collapse')
         let info.offset = -1
       endif
+    elseif has_key(cache, 'view')
+      let view = copy(cache.view)
+      let info = cache.info
     endif
     setlocal noreadonly modifiable
-    if len(to.lines) < line('$')
-      silent keepjumps execute (len(to.lines)+1) . ',$delete_'
+    if len(stat.lines) < line('$')
+      silent keepjumps execute (len(stat.lines)+1) . ',$delete_'
     endif
-    call setline(1, to.lines)
+    call setline(1, stat.lines)
+    let stat.tick = b:changedtick
     let b:fugitive_status = stat
     let b:fugitive_expanded = stat.expanded
     unlet! b:fugitive_collapse
@@ -3069,12 +3090,21 @@ function! s:StatusRender() abort
     setlocal nomodified readonly nomodifiable
   endtry
   if exists('view')
-    let view.lnum = s:StageSeek(info, view.lnum, to.lines)
+    let view.lnum = s:StageSeek(info, view.lnum, stat.lines)
     call winrestview(view)
+  endif
+  " Showing a cached snapshot does not complete the new read.
+  if cached
+    let stat.cached_cursor = getpos('.')[1:2]
+    return
   endif
   doautocmd <nomodeline> BufReadPost
   if bufnr('') == stat.bufnr
     execute s:DoAutocmd('User FugitiveIndex')
+    " Cursor restoration hooks shouldn't undo navigation in the cached view.
+    if moved && bufnr('') == stat.bufnr
+      call winrestview(view)
+    endif
     if exists('b:fugitive_commit_interactive')
       call s:CommitSelection(remove(b:, 'fugitive_commit_interactive'))
     endif
@@ -3083,6 +3113,7 @@ endfunction
 
 " Keep reads scoped to a buffer, writes to an index, and activity to a repo.
 let s:status_buffers = {}
+let s:status_cache = {}
 let s:stage_queues = {}
 let s:status_busy = {}
 
@@ -3134,7 +3165,7 @@ endfunction
 function! s:StatusInWindow(bufnr, func) abort
   if bufnr('') == a:bufnr
     call s:{a:func}()
-    return
+    return 1
   endif
   let win = exists('*win_execute') ? get(win_findbuf(a:bufnr), 0, 0) : 0
   if win
@@ -3146,9 +3177,31 @@ function! s:StatusInWindow(bufnr, func) abort
     finally
       noautocmd wincmd p
     endtry
-  elseif has_key(s:status_buffers, a:bufnr)
+  else
     " A hidden summary has no window to render into.  Retry on BufEnter.
-    let s:status_buffers[a:bufnr].reltime = []
+    if has_key(s:status_buffers, a:bufnr)
+      let s:status_buffers[a:bufnr].reltime = []
+    endif
+    return 0
+  endif
+  return 1
+endfunction
+
+function! s:StatusLeave() abort
+  let ctx = s:status_buffers[bufnr('')]
+  let ctx.reltime = []
+  if !exists('b:fugitive_status')
+    return
+  endif
+  let stat = b:fugitive_status
+  let cache = s:status_cache[ctx.key]
+  let cache.view = winsaveview()
+  let cache.info = s:StageInfo(cache.view.lnum)
+  " Inline diffs can change after the last Git read.  Never replace a
+  " newer snapshot with an older view of the same index.
+  if b:changedtick != stat.tick && has_key(cache, 'status') && cache.status.reltime is stat.reltime
+    let cache.status.lines = getline(1, '$')
+    let cache.status.expanded = deepcopy(stat.expanded)
   endif
 endfunction
 
@@ -3171,8 +3224,12 @@ function! s:StatusDelete(bufnr) abort
   endif
   call setbufvar(a:bufnr, 'fugitive_loading', {})
   call s:StatusActivity(ctx.git_dir, -1)
+  call s:StatusStop(stat)
+endfunction
+
+function! s:StatusStop(stat) abort
   " Config can have other consumers.  Only stop this buffer's own reads.
-  for result in get(stat, 'jobs', [])
+  for result in get(a:stat, 'jobs', [])
     if !has_key(result, 'job')
       continue
     elseif exists('*jobstop')
@@ -3181,6 +3238,55 @@ function! s:StatusDelete(bufnr) abort
       silent! call job_stop(result.job)
     endif
   endfor
+endfunction
+
+function! s:StatusWatch(ctx) abort
+  let key = a:ctx.key
+  if has_key(s:status_cache, key)
+    return
+  endif
+  " A zero buffer number is a cache-only read, independent of any window.
+  let s:status_cache[key] = {'ctx': extend(copy(a:ctx), {'bufnr': 0})}
+  let interval = get(g:, 'fugitive_status_cache_interval', 60000)
+  if interval > 0 && exists('*timer_start') && (exists('*jobstart') || exists('*ch_close_in'))
+    call timer_start(interval, function('s:StatusTick', [key]), {'repeat': -1})
+  endif
+endfunction
+
+function! s:StatusTick(key, timer) abort
+  let cache = s:status_cache[a:key]
+  if has_key(cache, 'loading') || has_key(s:stage_queues, cache.ctx.index)
+    return
+  endif
+  let buffers = filter(values(s:status_buffers), 'v:val.key ==# a:key')
+  if !isdirectory(cache.ctx.git_dir)
+    if empty(buffers)
+      call timer_stop(a:timer)
+      call remove(s:status_cache, a:key)
+    endif
+    return
+  endif
+  let visible = 0
+  for ctx in buffers
+    if !empty(getbufvar(ctx.bufnr, 'fugitive_loading')) || getbufvar(ctx.bufnr, '&modified')
+      return
+    endif
+    let visible += s:StatusInWindow(ctx.bufnr, 'ReloadStatusBuffer')
+  endfor
+  if !visible
+    call s:StatusRefresh(cache.ctx)
+  endif
+endfunction
+
+function! s:StatusRestore(ctx) abort
+  let status = get(s:status_cache[a:ctx.key], 'status', {})
+  if empty(status) || get(get(b:, 'fugitive_status', {}), 'reltime', []) is status.reltime
+    return
+  endif
+  let stat = copy(status)
+  let stat.bufnr = a:ctx.bufnr
+  let stat.expanded = deepcopy(status.expanded)
+  call s:StatusRender(stat)
 endfunction
 
 function! s:StatusJob(stat, args) abort
@@ -3220,7 +3326,12 @@ endfunction
 function! s:StatusReady(result, stat, ...) abort
   let stat = a:stat
   let stat.pending -= 1
-  if stat.pending || getbufvar(stat.bufnr, 'fugitive_loading') isnot stat
+  if stat.pending
+    return
+  endif
+  let cache = get(s:status_cache, stat.key, {})
+  let loading = stat.bufnr ? getbufvar(stat.bufnr, 'fugitive_loading') : get(cache, 'loading', {})
+  if loading isnot stat
     return
   endif
   try
@@ -3242,7 +3353,11 @@ function! s:StatusReady(result, stat, ...) abort
         let stat.unpushed = s:QueryLog(stat, [stat.head, '--not', '--remotes'])
       else
         unlet stat.pending stat.jobs
-        call s:StatusInWindow(stat.bufnr, 'StatusRender')
+        if !stat.bufnr
+          call s:StatusRender(stat)
+        elseif !s:StatusInWindow(stat.bufnr, 'StatusRender')
+          call s:StatusRender(extend(copy(stat), {'bufnr': 0}))
+        endif
         break
       endif
       let stat.pending -= 1
@@ -3251,11 +3366,15 @@ function! s:StatusReady(result, stat, ...) abort
       endif
     endwhile
   catch
-    call s:StatusError(v:exception)
-    let stat.message = 'Error: ' . substitute(matchstr(v:exception, '^[^\n]*'), '^fugitive: ', '', '')
-    call s:StatusInWindow(stat.bufnr, 'StatusMessage')
+    if stat.bufnr
+      call s:StatusError(v:exception)
+      let stat.message = 'Error: ' . substitute(matchstr(v:exception, '^[^\n]*'), '^fugitive: ', '', '')
+      call s:StatusInWindow(stat.bufnr, 'StatusMessage')
+    endif
   endtry
-  if getbufvar(stat.bufnr, 'fugitive_loading') is stat
+  if !stat.bufnr
+    unlet cache.loading
+  elseif getbufvar(stat.bufnr, 'fugitive_loading') is stat
     call setbufvar(stat.bufnr, 'fugitive_loading', {})
     try
       if get(stat, 'again')
@@ -3267,7 +3386,30 @@ function! s:StatusReady(result, stat, ...) abort
   endif
 endfunction
 
+function! s:StatusContext() abort
+  let dir = s:Dir()
+  let name = s:Slash(expand('%:p'))
+  let index = fugitive#Find('.git/index', dir)
+  if name !~# '^fugitive:'
+    let index = name
+  elseif len($GIT_INDEX_FILE)
+    let env = {}
+    call s:PrepareEnv(env, dir)
+    let index = get(env, 'GIT_INDEX_FILE', s:GitIndexFileEnv())
+  endif
+  let ctx = {'bufnr': bufnr(''), 'git_dir': dir, 'index': s:cpath(resolve(index)),
+        \ 'cmd': [dir, {'env': {'GIT_INDEX_FILE': FugitiveGitPath(index)}}]}
+  let ctx.key = string([s:cpath(dir), ctx.index])
+  return ctx
+endfunction
+
 function! fugitive#BufReadStatus(cmdbang) abort
+  let ctx = s:StatusContext()
+  " :edit can select another index without changing the buffer name.
+  if has_key(s:status_buffers, ctx.bufnr) && s:status_buffers[ctx.bufnr].key !=# ctx.key
+    call s:StatusDelete(ctx.bufnr)
+    unlet! b:fugitive_restore b:fugitive_status b:fugitive_expanded
+  endif
   if exists('b:fugitive_restore')
     let [lines, view] = remove(b:, 'fugitive_restore')
     setlocal noreadonly modifiable
@@ -3282,18 +3424,7 @@ function! fugitive#BufReadStatus(cmdbang) abort
     let b:fugitive_loading.again = 1
     return ''
   endif
-  let dir = s:Dir()
-  let name = s:Slash(expand('%:p'))
-  let index = fugitive#Find('.git/index', dir)
-  if name !~# '^fugitive:'
-    let index = name
-  elseif len($GIT_INDEX_FILE)
-    let env = {}
-    call s:PrepareEnv(env, dir)
-    let index = get(env, 'GIT_INDEX_FILE', s:GitIndexFileEnv())
-  endif
-  let ctx = {'bufnr': bufnr(''), 'git_dir': dir, 'index': s:cpath(resolve(index)),
-        \ 'cmd': [dir, {'env': {'GIT_INDEX_FILE': FugitiveGitPath(index)}}]}
+  call s:StatusWatch(ctx)
   let s:status_buffers[ctx.bufnr] = ctx
   let b:fugitive_type = 'index'
   setlocal readonly nomodifiable noswapfile nomodeline buftype=nowrite
@@ -3313,20 +3444,32 @@ endfunction
 
 function! s:StatusRefresh(ctx) abort
   let ctx = a:ctx
+  let cache = s:status_cache[ctx.key]
+  " An explicit read always starts fresh, even halfway through a timer job.
+  if has_key(cache, 'loading')
+    call s:StatusStop(remove(cache, 'loading'))
+  endif
   if has_key(s:stage_queues, ctx.index)
+    call s:StatusRestore(ctx)
     return ''
   endif
-  if !empty(get(b:, 'fugitive_loading'))
+  if ctx.bufnr && !empty(get(b:, 'fugitive_loading'))
     let b:fugitive_loading.again = 1
     return ''
   endif
   let ctx.reltime = reltime()
   let stat = extend(copy(ctx), {'work_tree': s:Tree(ctx.git_dir),
         \ 'git': s:GitShellCmd(), 'pending': 1, 'jobs': []})
+  if !ctx.bufnr
+    let cache.loading = stat
+    call s:StatusReady({}, stat)
+    return ''
+  endif
   let b:fugitive_loading = stat
   try
     call s:StatusActivity(ctx.git_dir, 1)
     doautocmd <nomodeline> BufReadPre
+    call s:StatusRestore(ctx)
   finally
     call s:StatusReady({}, stat)
   endtry
@@ -4535,6 +4678,9 @@ function! s:StageSeek(info, fallback, lines) abort
       let line += 1
       if getline(line) =~# '^@'
         let offset = +matchstr(getline(line), type . '\zs\d\+') - 1
+        if info.sigil ==# '@' && offset + 1 == info.offset
+          return line
+        endif
       elseif getline(line) =~# '^[ ' . type . ']'
         let offset += 1
       elseif getline(line) !~# '^[ @\+-]'
@@ -4684,6 +4830,10 @@ endfunction
 
 augroup fugitive_status
   autocmd!
+  autocmd BufWinLeave index,index.lock,fugitive://*//
+        \ if has_key(s:status_buffers, +expand('<abuf>')) |
+        \   call s:StatusInWindow(+expand('<abuf>'), 'StatusLeave') |
+        \ endif
   autocmd BufUnload index,index.lock,fugitive://*// call s:StatusUnload(+expand('<abuf>'))
   autocmd BufDelete,BufWipeout * call s:StatusDelete(+expand('<abuf>'))
   autocmd BufWritePost         * call fugitive#DidChange(+expand('<abuf>'), 0)

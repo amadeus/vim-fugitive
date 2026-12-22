@@ -27,7 +27,22 @@ that are part of Git repositories).
                         On Vim and Neovim with job support, the window opens
                         immediately.  Git runs in the background and the
                         previous contents stay visible during a refresh.
-                        Use |User_FugitiveIndex| to act on the updated list.
+                        Reopening the summary shows the last successful
+                        result immediately and starts a fresh read.  The
+                        cache is local to this Vim session and separate for
+                        each Git directory and index.  Use |User_FugitiveIndex|
+                        to act on the newly read list.
+
+                                             *g:fugitive_status_cache_interval*
+                        On editors with timers and job support, Fugitive
+                        refreshes local status once a minute after the first
+                        use of the summary, even when it is closed.  This
+                        does not run git fetch.  Set the interval in
+                        milliseconds before opening the summary.  Use 0 to
+                        disable periodic reads while keeping the cache.
+>
+                        let g:fugitive_status_cache_interval = 60000
+<
 
                                                 *:Git*
 :Git {args}             Run an arbitrary git command and display any output.
@@ -690,8 +705,9 @@ FugitiveStageBlob       After loading a staged blob (file) object.  These
                         same behavior as the other buffer types.
 
                                                 *User_FugitiveIndex*
-FugitiveIndex           After rendering the |fugitive-summary| buffer, in a
-                        window displaying that buffer.
+FugitiveIndex           After a fresh read updates the |fugitive-summary|
+                        buffer, in a window displaying that buffer.
+                        Restoring cached contents does not fire this event.
 
                                                 *User_FugitiveStatusBusy*
 FugitiveStatusBusy      When the first summary refresh or staging operation
@@ -705,6 +721,8 @@ FugitiveStatusIdle      When the last operation for that repository finishes,
                         In both events, FugitiveGitDir() identifies the
                         repository, which may differ from the current
                         buffer's.  These events are specific to the summary.
+                        Background reads that only update the cache are
+                        silent.
 
                                                 *FugitiveStatusBusy()*
 FugitiveStatusBusy()    Returns a Boolean indicating whether the current
