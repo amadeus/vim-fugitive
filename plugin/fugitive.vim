@@ -226,6 +226,15 @@ function! FugitiveDidChange(...) abort
   return call('fugitive#DidChange', a:000)
 endfunction
 
+" FugitiveStatusBusy() returns whether the summary for this repository is
+" refreshing or has pending stage/unstage operations.  Pass a Git dir or a
+" buffer number to query another repository.  During User FugitiveStatusBusy
+" and FugitiveStatusIdle the default is the repository that fired the event.
+function! FugitiveStatusBusy(...) abort
+  let target = a:0 ? a:1 : -1
+  return fugitive#StatusBusy(FugitiveGitDir(target is# 0 ? bufnr('') : target))
+endfunction
+
 " FugitiveHead() retrieves the name of the current branch. If the current HEAD
 " is detached, FugitiveHead() will return the empty string, unless the
 " optional argument is given, in which case the hash of the current commit

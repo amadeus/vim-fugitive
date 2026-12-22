@@ -24,6 +24,11 @@ that are part of Git repositories).
                         open for the current repository, it is focused
                         instead.  Press g?  or see |fugitive-maps| for usage.
 
+                        On Vim and Neovim with job support, the window opens
+                        immediately.  Git runs in the background and the
+                        previous contents stay visible during a refresh.
+                        Use |User_FugitiveIndex| to act on the updated list.
+
                                                 *:Git*
 :Git {args}             Run an arbitrary git command and display any output.
                         On UNIX this uses a pty and on other platforms it uses
@@ -285,6 +290,11 @@ visual mode to operate on multiple files or partial hunks.
 
                                                 *fugitive-staging-maps*
 Staging/unstaging maps ~
+
+In the summary, s, u, -, and U queue changes to the index in the background
+on editors with job support.  Each action uses the paths or patch selected
+when you pressed the key.  Changes to the same index run in order, even if
+you close the window.  The summary refreshes when the queue drains.
 
                                                 *fugitive_s*
 s                       Stage (add) the file or hunk under the cursor.
@@ -680,7 +690,40 @@ FugitiveStageBlob       After loading a staged blob (file) object.  These
                         same behavior as the other buffer types.
 
                                                 *User_FugitiveIndex*
-FugitiveIndex           After loading the |fugitive-summary| buffer.
+FugitiveIndex           After rendering the |fugitive-summary| buffer, in a
+                        window displaying that buffer.
+
+                                                *User_FugitiveStatusBusy*
+FugitiveStatusBusy      When the first summary refresh or staging operation
+                        starts for a repository.
+
+                                                *User_FugitiveStatusIdle*
+FugitiveStatusIdle      When the last operation for that repository finishes,
+                        including the refresh after staging or unstaging.
+                        Also fires on failure or cancellation.
+
+                        In both events, FugitiveGitDir() identifies the
+                        repository, which may differ from the current
+                        buffer's.  These events are specific to the summary.
+
+                                                *FugitiveStatusBusy()*
+FugitiveStatusBusy()    Returns a Boolean indicating whether the current
+                        repository's summary is busy.  Optionally pass a
+                        buffer number or Git directory.  The value is
+                        updated before either event fires.
+
+                        Use git_activity as a lualine component to show
+                        activity without running Git on each redraw.
+>lua
+        local function git_activity()
+          return vim.fn.FugitiveStatusBusy() and 'Git…' or ''
+        end
+
+        vim.api.nvim_create_autocmd('User', {
+          pattern = { 'FugitiveStatusBusy', 'FugitiveStatusIdle' },
+          callback = function() require('lualine').refresh() end,
+        })
+<
 
                                                 *User_FugitivePager*
 FugitivePager           After loading a temp file created by a command like

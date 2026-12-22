@@ -337,6 +337,9 @@ function! fugitive#Wait(job_or_jobs, ...) abort
   let original = type(a:job_or_jobs) == type([]) ? copy(a:job_or_jobs) : [a:job_or_jobs]
   let jobs = map(copy(original), 'type(v:val) ==# type({}) ? get(v:val, "job", "") : v:val')
   call filter(jobs, 'type(v:val) !=# type("")')
+  if empty(jobs)
+    return a:job_or_jobs
+  endif
   let timeout_ms = a:0 ? a:1 : -1
   if exists('*jobwait')
     call map(copy(jobs), 'chanclose(v:val, "stdin")')
@@ -378,6 +381,10 @@ function! s:JobVimExit(dict, callback, temp, job, status) abort
 endfunction
 
 function! s:JobNvimExit(dict, callback, job, data, type) dict abort
+  " At shutdown Neovim can run on_exit without flushing buffered output.
+  if get(v:, 'exiting', v:null) isnot v:null
+    return
+  endif
   let a:dict.stdout = self.stdout
   let a:dict.stderr = self.stderr
   let a:dict.exit_status = a:data
@@ -395,12 +402,16 @@ function! s:JobExecute(argv, jopts, stdin, callback, ...) abort
           \ 'on_exit': function('s:JobNvimExit', [dict, cb])})
     try
       let dict.job = jobstart(a:argv, a:jopts)
-      if !empty(a:stdin)
-        call chansend(dict.job, a:stdin)
+      if dict.job > 0
+        if !empty(a:stdin)
+          call chansend(dict.job, a:stdin)
+        endif
+        call chanclose(dict.job, 'stdin')
+      else
+        unlet dict.job
       endif
-      call chanclose(dict.job, 'stdin')
     catch /^Vim\%((\a\+)\)\=:E475:/
-      let [dict.exit_status, dict.stdout, dict.stderr] = [122, [''], ['']]
+      unlet! dict.job
     endtry
   elseif exists('*ch_close_in')
     let temp = tempname()
@@ -419,8 +430,8 @@ function! s:JobExecute(argv, jopts, stdin, callback, ...) abort
     endif
     let dict.job = job_start(a:argv, a:jopts)
     if job_status(dict.job) ==# 'fail'
-      let [dict.exit_status, dict.stdout, dict.stderr] = [122, [''], ['']]
       unlet dict.job
+      call delete(temp . '.in')
     endif
   elseif &shell !~# 'sh' || &shell =~# 'fish\|\%(powershell\|pwsh\)\%(\.exe\)\=$'
     throw 'fugitive: Vim 8 or higher required to use ' . &shell
@@ -443,7 +454,11 @@ function! s:JobExecute(argv, jopts, stdin, callback, ...) abort
       call delete(outfile . '.in')
     endtry
   endif
-  if empty(a:callback)
+  " A failed start has no exit callback.  Complete it here as well.
+  if !has_key(dict, 'job') && !has_key(dict, 'exit_status')
+    let [dict.exit_status, dict.stdout, dict.stderr] = [122, [''], ['Failed to start ' . a:argv[0]]]
+    call call(cb[0], [dict] + cb[1:-1])
+  elseif empty(a:callback)
     call fugitive#Wait(dict)
   endif
   return dict
@@ -2617,51 +2632,62 @@ function! s:AddSection(to, label, lines, ...) abort
   call extend(a:to.lines, ['', a:label . (len(note) ? ': ' . note : ' (' . len(a:lines) . ')')] + s:Format(a:lines))
 endfunction
 
-function! s:AddDiffSection(to, stat, label, files) abort
+function! s:AddFileSection(to, stat, label, files) abort
   if empty(a:files)
     return
   endif
-  let diff_section = a:stat.diff[a:label]
-  let expanded = a:stat.expanded[a:label]
-  let was_expanded = get(getbufvar(a:stat.bufnr, 'fugitive_expanded', {}), a:label, {})
+  let was_expanded = get(b:, 'fugitive_collapse') ? {} : get(get(b:, 'fugitive_expanded', {}), a:label, {})
   call extend(a:to.lines, ['', a:label . ' (' . len(a:files) . ')'])
-  for file in a:files
-    call add(a:to.lines, s:Format(file))
-    if has_key(was_expanded, file.filename)
-      let [diff, start] = s:StageInlineGetDiff(diff_section, file)
-      if len(diff)
-        let expanded[file.filename] = [start]
-        call extend(a:to.lines, diff)
-      endif
-    endif
-  endfor
-endfunction
-
-function! s:QueryLog(refspec, limit, dir) abort
-  let [log, exec_error] = s:LinesError(['log', '-n', '' . a:limit, '--pretty=format:%h%x09%s'] + a:refspec + ['--'], a:dir)
-  call map(log, 'split(v:val, "\t", 1)')
-  call map(log, '{"type": "Log", "commit": v:val[0], "subject": join(v:val[1 : -1], "\t")}')
-  let result = {'error': exec_error ? 1 : 0, 'overflow': 0, 'entries': log}
-  if len(log) == a:limit
-    call remove(log, -1)
-    let result.overflow = 1
-  endif
-  return result
-endfunction
-
-function! s:QueryLogRange(old, new, dir) abort
-  if empty(a:old) || empty(a:new)
-    return {'error': 2, 'overflow': 0, 'entries': []}
-  endif
-  return s:QueryLog([a:old . '..' . a:new], 256, a:dir)
-endfunction
-
-function! s:AddLogSection(to, label, log) abort
-  if empty(a:log.entries)
+  let lines = map(copy(a:files), 'v:val.status . " " . v:val.filename')
+  if empty(was_expanded)
+    call extend(a:to.lines, lines)
     return
   endif
-  let label = a:label . ' (' . len(a:log.entries) . (a:log.overflow ? '+' : '') . ')'
-  call extend(a:to.lines, ['', label] + s:Format(a:log.entries))
+  " Copy unexpanded rows in batches, even for a very large section.
+  let first = 0
+  for file in filter(copy(a:files), 'has_key(was_expanded, v:val.filename)')
+    let [diff, start] = s:StageInlineGetDiff(a:stat.diff[a:label], file)
+    if len(diff)
+      let a:stat.expanded[a:label][file.filename] = [start]
+      let last = index(lines, s:FormatFile(file), first)
+      call extend(a:to.lines, lines[first : last])
+      call extend(a:to.lines, diff)
+      let first = last + 1
+    endif
+  endfor
+  call extend(a:to.lines, lines[first :])
+endfunction
+
+function! s:QueryLog(stat, refspec) abort
+  return s:StatusJob(a:stat, ['log', '-n', '256', '--pretty=format:%h%x09%s'] + a:refspec + ['--'])
+endfunction
+
+function! s:QueryLogRange(stat, old, new) abort
+  if empty(a:old) || empty(a:new)
+    return {'exit_status': 2}
+  endif
+  return s:QueryLog(a:stat, [a:old . '..' . a:new])
+endfunction
+
+function! s:AddLogSection(to, label, result) abort
+  if a:result.exit_status
+    return
+  endif
+  let log = copy(a:result.stdout)
+  if !empty(log) && empty(log[-1])
+    call remove(log, -1)
+  endif
+  if empty(log)
+    return
+  endif
+  call map(log, 'split(v:val, "\t", 1)')
+  call map(log, '{"type": "Log", "commit": v:val[0], "subject": join(v:val[1 : -1], "\t")}')
+  let overflow = len(log) == 256
+  if overflow
+    call remove(log, -1)
+  endif
+  let label = a:label . ' (' . len(log) . (overflow ? '+' : '') . ')'
+  call extend(a:to.lines, ['', label] + s:Format(log))
 endfunction
 
 let s:rebase_abbrevs = {
@@ -2686,7 +2712,7 @@ function! s:MapStatus() abort
   call s:Map('x', 's', ":<C-U>execute <SID>Do('Stage',1)<CR>", '<silent>')
   call s:Map('n', 'u', ":<C-U>execute <SID>Do('Unstage',0)<CR>", '<silent>')
   call s:Map('x', 'u', ":<C-U>execute <SID>Do('Unstage',1)<CR>", '<silent>')
-  call s:Map('n', 'U', ":<C-U>Git reset -q<CR>", '<silent>')
+  call s:Map('n', 'U', ":<C-U>call <SID>DoToggleStagedHeading()<CR>", '<silent>')
   call s:MapMotion('gu', "exe <SID>StageJump(v:count, 'Untracked', 'Unstaged')")
   call s:MapMotion('gU', "exe <SID>StageJump(v:count, 'Unstaged', 'Untracked')")
   call s:MapMotion('gs', "exe <SID>StageJump(v:count, 'Staged')")
@@ -2727,33 +2753,44 @@ function! s:MapStatus() abort
   call s:Map('x', '.', ':<C-U> <C-R>=<SID>StageArgs(1)<CR><Home>')
 endfunction
 
-function! s:StatusProcess(result, stat) abort
+function! s:StatusProcess(stat) abort
   let stat = a:stat
   let status_exec = a:stat.status
   let config = a:stat.config
-  let dir = s:Dir(config)
   try
-    let [staged, unstaged, untracked] = [[], [], []]
-    let stat.props = {}
+    if !has_key(stat, 'output')
+      if get(status_exec, 'exit_status')
+        let error = s:JoinChomp(status_exec.stderr)
+        call s:throw(empty(error) ? 'git status failed' : error)
+      endif
+      let stat.props = {}
+      let stat.files = {'Staged': {}, 'Unstaged': {}}
+      let [stat.staged, stat.unstaged, stat.untracked] = [[], [], []]
+      let stat.offset = 0
+      let stdout = get(status_exec, 'stdout', [''])
+      let stat.output = len(stdout) == 1 ? split(stdout[0], "\n", 1)[0:-2] :
+            \ split(tr(join(stdout, "\1"), "\1\n", "\n\1"), "\1", 1)[0:-2]
+    endif
+    let [staged, unstaged, untracked] = [stat.staged, stat.unstaged, stat.untracked]
+    let [first_staged, first_unstaged] = [len(staged), len(unstaged)]
+    let output = stat.output
+    let i = stat.offset
+    let stop = exists('*timer_start') ? min([i + 256, len(output)]) : len(output)
 
     if empty(status_exec)
       let stat.branch = FugitiveHead(0, config)
 
-    elseif status_exec.exit_status
-      let stat.error = s:JoinChomp(status_exec.stderr)
-      return
-
     elseif status_exec.args[-1] ==# '--porcelain=v2'
-      let output = split(tr(join(status_exec.stdout, "\1"), "\1\n", "\n\1"), "\1", 1)[0:-2]
-      let i = 0
-      while i < len(output)
+      while i < stop
         let line = output[i]
-        let prop = matchlist(line, '# \(\S\+\) \(.*\)')
-        if len(prop)
-          let stat.props[prop[1]] = prop[2]
+        if line[0] ==# '#'
+          let prop = matchlist(line, '^# \(\S\+\) \(.*\)')
+          if len(prop)
+            let stat.props[prop[1]] = prop[2]
+          endif
         elseif line[0] ==# '?'
           call add(untracked, {'type': 'File', 'status': line[0], 'filename': line[2:-1], 'relative': [line[2:-1]]})
-        elseif line[0] !=# '#'
+        else
           if line[0] ==# 'u'
             let file = matchstr(line, '^.\{37\} \x\{40,\} \x\{40,\} \x\{40,\} \zs.*$')
           else
@@ -2772,7 +2809,6 @@ function! s:StatusProcess(result, stat) abort
             call add(staged, {'type': 'File', 'status': line[2], 'filename': filename, 'relative': relative, 'submodule': sub})
           endif
           if line[3] !=# '.'
-            let sub = matchstr(line, '^[12u] .. \zs....')
             call add(unstaged, {'type': 'File', 'status': get({'C':'M','M':'?','U':'?'}, matchstr(sub, 'S\.*\zs[CMU]'), line[3]), 'filename': file, 'relative': [file], 'submodule': sub})
           endif
         endif
@@ -2781,19 +2817,19 @@ function! s:StatusProcess(result, stat) abort
       let stat.branch = substitute(get(stat.props, 'branch.head', '(unknown)'), '\C^(\%(detached\|unknown\))$', '', '')
 
     else
-      let output = split(tr(join(status_exec.stdout, "\1"), "\1\n", "\n\1"), "\1", 1)[0:-2]
-      while get(output, 0, '') =~# '^\l\+:'
-        call remove(output, 0)
-      endwhile
-      let branch = matchstr(output[0], '^## \zs\S\+\ze\%($\| \[\)')
-      if branch =~# '\.\.\.'
-        let stat.branch = split(branch, '\.\.\.')[0]
-      else
-        let stat.branch = branch ==# 'HEAD' ? '' : branch
+      if i == 0
+        while get(output, i, '') =~# '^\l\+:'
+          let i += 1
+        endwhile
+        let branch = matchstr(output[i], '^## \zs\S\+\ze\%($\| \[\)')
+        if branch =~# '\.\.\.'
+          let stat.branch = split(branch, '\.\.\.')[0]
+        else
+          let stat.branch = branch ==# 'HEAD' ? '' : branch
+        endif
       endif
 
-      let i = 0
-      while i < len(output)
+      while i < stop
         let line = output[i]
         let file = line[3:-1]
         let i += 1
@@ -2818,24 +2854,32 @@ function! s:StatusProcess(result, stat) abort
       endwhile
     endif
 
-    let diff_cmd = stat.cmd + ['-c', 'diff.suppressBlankEmpty=false', '-c', 'core.quotePath=false', 'diff', '--color=never', '--no-ext-diff', '--no-prefix']
+    for dict in staged[first_staged :]
+      let stat.files.Staged[dict.filename] = dict
+    endfor
+    for dict in unstaged[first_unstaged :]
+      let stat.files.Unstaged[dict.filename] = dict
+    endfor
+    " Large porcelain results can themselves take seconds to parse in Vim.
+    if i < len(output)
+      let stat.offset = i
+      let stat.pending += 1
+      call timer_start(1, function('s:StatusReady', [{}, stat]))
+      return
+    endif
+    unlet stat.offset stat.output
+
+    let diff_cmd = ['--literal-pathspecs', '-c', 'diff.suppressBlankEmpty=false', '-c', 'core.quotePath=false', 'diff', '--color=never', '--no-ext-diff', '--no-prefix']
     let stat.diff = {'Staged': {'stdout': ['']}, 'Unstaged': {'stdout': ['']}}
     if len(staged)
-      let stat.diff['Staged'] = fugitive#Execute(diff_cmd + ['--cached'], function('len'))
+      let stat.diff['Staged'] = s:StatusJob(stat, diff_cmd + ['--cached'])
     endif
     if len(unstaged)
-      let stat.diff['Unstaged'] = fugitive#Execute(diff_cmd + ['--'] + map(copy(unstaged), 'stat.work_tree . "/" . v:val.relative[0]'), function('len'))
+      " Limit the diff to changed paths unless the list would make the
+      " command line too long.  Git can walk the tree in the background.
+      let paths = map(copy(unstaged), 'v:val.relative[0]')
+      let stat.diff['Unstaged'] = s:StatusJob(stat, diff_cmd + (len(join(paths)) < 16384 ? ['--'] + paths : []))
     endif
-
-    let [stat.staged, stat.unstaged, stat.untracked] = [staged, unstaged, untracked]
-
-    let stat.files = {'Staged': {}, 'Unstaged': {}}
-    for dict in staged
-      let stat.files['Staged'][dict.filename] = dict
-    endfor
-    for dict in unstaged
-      let stat.files['Unstaged'][dict.filename] = dict
-    endfor
 
     let branch = stat.branch
     let fetch_remote = config.Get('branch.' . branch . '.remote', 'origin')
@@ -2880,40 +2924,50 @@ function! s:StatusProcess(result, stat) abort
         let stat.pull_type = 'Merge'
       endif
     endif
+    call s:StatusRefs(stat)
   endtry
 endfunction
 
-function! s:StatusRender(stat) abort
+function! s:StatusRefs(stat) abort
+  let stat = a:stat
+  let pull_ref = stat.merge
+  if stat.fetch_remote !=# '.'
+    let pull_ref = substitute(pull_ref, '^refs/heads/', 'refs/remotes/' . stat.fetch_remote . '/', '')
+  endif
+
+  let push_ref = stat.push
+  if stat.push_remote !=# '.'
+    let push_ref = substitute(push_ref, '^refs/heads/', 'refs/remotes/' . stat.push_remote . '/', '')
+  endif
+
+  let stat.head = empty(stat.branch) ? stat.rev_parse.stdout[0] : stat.branch
+  let stat.push_short = substitute(push_ref, '^refs/\w\+/', '', '')
+  let stat.pull_short = substitute(pull_ref, '^refs/\w\+/', '', '')
+  let stat.show_push = push_ref !=# pull_ref
+  let push_ref = stat.show_push ? push_ref : ''
+  let ab = get(stat.props, 'branch.ab', '')
+  let stat.unpushed_push = s:QueryLogRange(stat, push_ref, stat.head)
+  let stat.unpushed_pull = ab =~# '^+0 ' ? {'exit_status': 0, 'stdout': []} : s:QueryLogRange(stat, pull_ref, stat.head)
+  let stat.unpulled_push = s:QueryLogRange(stat, stat.head, push_ref)
+  let stat.unpulled_pull = s:QueryLogRange(stat, stat.head, ab =~# ' -0$' ? '' : pull_ref)
+  for ref in ['CHERRY_PICK_HEAD', 'REVERT_HEAD']
+    if filereadable(fugitive#Find('.git/' . ref, stat.git_dir))
+      let stat.pick_head = s:StatusJob(stat, ['rev-parse', '--short', ref, '--'])
+      break
+    endif
+  endfor
+endfunction
+
+function! s:StatusRender() abort
+  let stat = b:fugitive_loading
+  let dir = stat.git_dir
+  let config = stat.config
   try
-    let stat = a:stat
-    call fugitive#Wait(stat.running)
-    if has_key(stat, 'error')
-      return 'echoerr ' . string('fugitive: ' . stat.error)
-    endif
-    let [staged, unstaged, untracked, config] = [stat.staged, stat.unstaged, stat.untracked, stat.config]
-    let dir = s:Dir(config)
-
-    let pull_ref = stat.merge
-    if stat.fetch_remote !=# '.'
-      let pull_ref = substitute(pull_ref, '^refs/heads/', 'refs/remotes/' . stat.fetch_remote . '/', '')
-    endif
-
-    let push_ref = stat.push
-    if stat.push_remote !=# '.'
-      let push_ref = substitute(push_ref, '^refs/heads/', 'refs/remotes/' . stat.push_remote . '/', '')
-    endif
-
-    let push_short = substitute(push_ref, '^refs/\w\+/', '', '')
-    let pull_short = substitute(pull_ref, '^refs/\w\+/', '', '')
-
     if isdirectory(fugitive#Find('.git/rebase-merge/', dir))
       let rebasing_dir = fugitive#Find('.git/rebase-merge/', dir)
     elseif isdirectory(fugitive#Find('.git/rebase-apply/', dir))
       let rebasing_dir = fugitive#Find('.git/rebase-apply/', dir)
     endif
-
-    call fugitive#Wait(stat.rev_parse)
-    let head = empty(stat.branch) ? stat.rev_parse.stdout[0] : stat.branch
 
     let rebasing = []
     let rebasing_head = 'detached HEAD'
@@ -2954,26 +3008,17 @@ function! s:StatusRender(stat) abort
       catch
       endtry
     endif
-    if exists('merge_msg')
-      if filereadable(fugitive#Find('.git/CHERRY_PICK_HEAD', dir))
-        let pick_head = fugitive#Execute(['rev-parse', '--short', 'CHERRY_PICK_HEAD', '--'], dir).stdout[0]
-        if !empty(pick_head)
-          call add(sequencing, {'type': 'Rebase', 'status': 'pick', 'commit': pick_head, 'subject': merge_msg})
-        endif
-      elseif filereadable(fugitive#Find('.git/REVERT_HEAD', dir))
-        let pick_head = fugitive#Execute(['rev-parse', '--short', 'REVERT_HEAD', '--'], dir).stdout[0]
-        if !empty(pick_head)
-          call add(sequencing, {'type': 'Rebase', 'status': 'revert', 'commit': pick_head, 'subject': merge_msg})
-        endif
-      endif
+    if exists('merge_msg') && has_key(stat, 'pick_head') && !stat.pick_head.exit_status
+      let action = stat.pick_head.args[2] ==# 'REVERT_HEAD' ? 'revert' : 'pick'
+      call add(sequencing, {'type': 'Rebase', 'status': action, 'commit': stat.pick_head.stdout[0], 'subject': merge_msg})
     endif
 
     let stat.expanded = {'Staged': {}, 'Unstaged': {}}
     let to = {'lines': []}
-    call s:AddHeader(to, 'Head', head)
-    call s:AddHeader(to, stat.pull_type, pull_short)
-    if push_ref !=# pull_ref
-      call s:AddHeader(to, 'Push', push_short)
+    call s:AddHeader(to, 'Head', stat.head)
+    call s:AddHeader(to, stat.pull_type, stat.pull_short)
+    if stat.show_push
+      call s:AddHeader(to, 'Push', stat.push_short)
     endif
     if empty(stat.work_tree)
       if get(fugitive#ConfigGetAll('core.bare', config), 0, '') !~# '^\%(false\|no|off\|0\|\)$'
@@ -2988,107 +3033,304 @@ function! s:StatusRender(stat) abort
 
     call s:AddSection(to, 'Rebasing ' . rebasing_head, rebasing)
     call s:AddSection(to, get(get(sequencing, 0, {}), 'status', '') ==# 'revert' ? 'Reverting' : 'Cherry Picking', sequencing)
-    call s:AddSection(to, 'Untracked', untracked)
-    call s:AddDiffSection(to, stat, 'Unstaged', unstaged)
-    call s:AddDiffSection(to, stat, 'Staged', staged)
+    call s:AddFileSection(to, stat, 'Untracked', stat.untracked)
+    call s:AddFileSection(to, stat, 'Unstaged', stat.unstaged)
+    call s:AddFileSection(to, stat, 'Staged', stat.staged)
 
-    let unique_push_ref = push_ref ==# pull_ref ? '' : push_ref
-    let unpushed_push = s:QueryLogRange(unique_push_ref, head, dir)
-    if get(stat.props, 'branch.ab') =~# '^+0 '
-      let unpushed_pull = {'error': 0, 'overflow': 0, 'entries': []}
-    else
-      let unpushed_pull = s:QueryLogRange(pull_ref, head, dir)
-    endif
     " If the push ref is defined but nowhere to be found at the remote,
     " pretend it's the same as the pull ref
-    if unpushed_push.error == 1
-      let unpushed_push = unpushed_pull
+    if stat.unpushed_push.exit_status && has_key(stat.unpushed_push, 'args')
+      let stat.unpushed_push = stat.unpushed_pull
     endif
-    call s:AddLogSection(to, 'Unpushed to ' . push_short, unpushed_push)
-    call s:AddLogSection(to, 'Unpushed to ' . pull_short, unpushed_pull)
-    if unpushed_push.error && unpushed_pull.error && empty(rebasing) &&
-          \ !empty(stat.push_remote . stat.fetch_remote)
-      call s:AddLogSection(to, 'Unpushed to *', s:QueryLog([head, '--not', '--remotes'], 256, dir))
+    call s:AddLogSection(to, 'Unpushed to ' . stat.push_short, stat.unpushed_push)
+    call s:AddLogSection(to, 'Unpushed to ' . stat.pull_short, stat.unpushed_pull)
+    if has_key(stat, 'unpushed') && empty(rebasing)
+      call s:AddLogSection(to, 'Unpushed to *', stat.unpushed)
     endif
-    call s:AddLogSection(to, 'Unpulled from ' . push_short, s:QueryLogRange(head, unique_push_ref, dir))
-    if len(pull_ref) && get(stat.props, 'branch.ab') !~# ' -0$'
-      call s:AddLogSection(to, 'Unpulled from ' . pull_short, s:QueryLogRange(head, pull_ref, dir))
-    endif
+    call s:AddLogSection(to, 'Unpulled from ' . stat.push_short, stat.unpulled_push)
+    call s:AddLogSection(to, 'Unpulled from ' . stat.pull_short, stat.unpulled_pull)
 
-    let bufnr = stat.bufnr
+    if exists('b:fugitive_status')
+      let view = winsaveview()
+      let info = s:StageInfo(view.lnum)
+      if get(b:, 'fugitive_collapse')
+        let info.offset = -1
+      endif
+    endif
     setlocal noreadonly modifiable
     if len(to.lines) < line('$')
       silent keepjumps execute (len(to.lines)+1) . ',$delete_'
     endif
     call setline(1, to.lines)
-    call setbufvar(bufnr, 'fugitive_status', stat)
-    call setbufvar(bufnr, 'fugitive_expanded', stat.expanded)
-    setlocal nomodified readonly nomodifiable
-    return ''
+    let b:fugitive_status = stat
+    let b:fugitive_expanded = stat.expanded
+    unlet! b:fugitive_collapse
   finally
-    let b:fugitive_type = 'index'
+    setlocal nomodified readonly nomodifiable
   endtry
+  if exists('view')
+    let view.lnum = s:StageSeek(info, view.lnum, to.lines)
+    call winrestview(view)
+  endif
+  doautocmd <nomodeline> BufReadPost
+  if bufnr('') == stat.bufnr
+    execute s:DoAutocmd('User FugitiveIndex')
+    if exists('b:fugitive_commit_interactive')
+      call s:CommitSelection(remove(b:, 'fugitive_commit_interactive'))
+    endif
+  endif
 endfunction
 
-function! s:StatusRetrieve(bufnr, ...) abort
-  let amatch = s:Slash(fnamemodify(bufname(a:bufnr), ':p'))
-  let dir = s:Dir(a:bufnr)
-  let config = fugitive#Config(dir, function('len'))
+" Keep reads scoped to a buffer, writes to an index, and activity to a repo.
+let s:status_buffers = {}
+let s:stage_queues = {}
+let s:status_busy = {}
 
-  let cmd = [dir]
-  if amatch !~# '^fugitive:' && s:cpath($GIT_INDEX_FILE !=# '' ? resolve(s:GitIndexFileEnv()) : fugitive#Find('.git/index', dir)) !=# s:cpath(amatch)
-    let cmd += [{'env': {'GIT_INDEX_FILE': FugitiveGitPath(amatch)}}]
+function! fugitive#StatusBusy(dir) abort
+  return has_key(s:status_busy, s:cpath(a:dir)) ? v:true : v:false
+endfunction
+
+function! s:StatusError(message) abort
+  echohl ErrorMsg
+  echomsg 'fugitive: ' . substitute(a:message, '^fugitive: ', '', '')
+  echohl None
+endfunction
+
+function! s:StatusMessage() abort
+  if !exists('b:fugitive_status')
+    setlocal noreadonly modifiable
+    call setline(1, get(get(b:, 'fugitive_loading', {}), 'message', 'Loading Git status...'))
+    setlocal nomodified readonly nomodifiable
   endif
+endfunction
 
+function! s:StatusActivity(dir, delta) abort
+  let key = s:cpath(a:dir)
+  let busy = get(s:status_busy, key, 0) + a:delta
+  let s:status_busy[key] = busy
+  if !busy
+    call remove(s:status_busy, key)
+  elseif busy != 1 || a:delta < 0
+    return
+  endif
+  if exists('g:fugitive_event')
+    let save = g:fugitive_event
+  endif
+  try
+    let g:fugitive_event = a:dir
+    execute s:DoAutocmd('User FugitiveStatus' . (busy ? 'Busy' : 'Idle'))
+  catch
+    call s:StatusError(v:exception)
+  finally
+    if exists('save')
+      let g:fugitive_event = save
+    else
+      unlet! g:fugitive_event
+    endif
+  endtry
+  redrawstatus
+endfunction
+
+function! s:StatusInWindow(bufnr, func) abort
+  if bufnr('') == a:bufnr
+    call s:{a:func}()
+    return
+  endif
+  let win = exists('*win_execute') ? get(win_findbuf(a:bufnr), 0, 0) : 0
+  if win
+    call win_execute(win, 'call ' . expand('<SID>') . a:func . '()')
+  elseif bufwinnr(a:bufnr) > 0
+    try
+      noautocmd execute bufwinnr(a:bufnr) . 'wincmd w'
+      call s:{a:func}()
+    finally
+      noautocmd wincmd p
+    endtry
+  elseif has_key(s:status_buffers, a:bufnr)
+    " A hidden summary has no window to render into.  Retry on BufEnter.
+    let s:status_buffers[a:bufnr].reltime = []
+  endif
+endfunction
+
+function! s:StatusUnload(bufnr) abort
+  " An explicit :edit discards the lines before BufReadCmd.  Keep the view
+  " usable until its replacement is ready, including any expanded hunks.
+  if a:bufnr == bufnr('') && has_key(s:status_buffers, a:bufnr)
+    let b:fugitive_restore = [getline(1, '$'), winsaveview()]
+  endif
+endfunction
+
+function! s:StatusDelete(bufnr) abort
+  if !has_key(s:status_buffers, a:bufnr)
+    return
+  endif
+  let ctx = remove(s:status_buffers, a:bufnr)
+  let stat = getbufvar(a:bufnr, 'fugitive_loading')
+  if empty(stat)
+    return
+  endif
+  call setbufvar(a:bufnr, 'fugitive_loading', {})
+  call s:StatusActivity(ctx.git_dir, -1)
+  " Config can have other consumers.  Only stop this buffer's own reads.
+  for result in get(stat, 'jobs', [])
+    if !has_key(result, 'job')
+      continue
+    elseif exists('*jobstop')
+      silent! call jobstop(result.job)
+    else
+      silent! call job_stop(result.job)
+    endif
+  endfor
+endfunction
+
+function! s:StatusJob(stat, args) abort
+  let a:stat.pending += 1
+  let result = fugitive#Execute(a:stat.cmd + a:args, function('s:StatusReady'), a:stat)
+  call add(a:stat.jobs, result)
+  return result
+endfunction
+
+function! s:StatusRetrieve(stat) abort
+  let stat = a:stat
+  if has_key(stat, 'version')
+    let git_version = matchstr(get(stat.version.stdout, 0, ''), '\d[^[:space:]]\+')
+    if stat.version.exit_status || empty(git_version)
+      let error = s:JoinChomp(stat.version.stderr)
+      call s:throw(empty(error) ? 'cannot execute Git' : error)
+    endif
+    let s:git_versions[stat.git] = git_version
+  endif
+  if empty(fugitive#GitVersion())
+    call s:throw('cannot execute Git')
+  elseif !fugitive#GitVersion(1, 8, 5)
+    call s:throw('Git 1.8.5 or newer required')
+  endif
+  let stat.pending += 1
+  let stat.config = fugitive#Config(stat.git_dir, function('s:StatusReady'), stat)
   if fugitive#GitVersion(2, 15)
-    call add(cmd, '--no-optional-locks')
+    let stat.cmd = stat.cmd + ['--no-optional-locks']
   endif
+  let stat.rev_parse = s:StatusJob(stat, ['rev-parse', '--short', 'HEAD', '--'])
+  let stat.status = empty(stat.work_tree) ? {} :
+        \ s:StatusJob(stat, ['status', '-bz', fugitive#GitVersion(2, 11) ? '--porcelain=v2' : '--porcelain'])
+endfunction
 
-  let rev_parse_cmd = cmd + ['rev-parse', '--short', 'HEAD', '--']
-
-  let stat = {'bufnr': a:bufnr, 'reltime': reltime(), 'work_tree': s:Tree(dir), 'cmd': cmd, 'config': config}
-  if empty(stat.work_tree)
-    let stat.rev_parse = call('fugitive#Execute', [rev_parse_cmd, function('s:StatusProcess'), stat] + a:000)
-    let stat.status = {}
-    let stat.running = stat.rev_parse
-  else
-    let stat.rev_parse = fugitive#Execute(rev_parse_cmd)
-    let status_cmd = cmd + ['status', '-bz', fugitive#GitVersion(2, 11) ? '--porcelain=v2' : '--porcelain']
-    let stat.status = call('fugitive#Execute', [status_cmd, function('s:StatusProcess'), stat] + a:000)
-    let stat.running = stat.status
+" Each round starts independent jobs together.  Count the caller too, because
+" a cached config or a failed job can call back before the next job starts.
+function! s:StatusReady(result, stat, ...) abort
+  let stat = a:stat
+  let stat.pending -= 1
+  if stat.pending || getbufvar(stat.bufnr, 'fugitive_loading') isnot stat
+    return
   endif
-  return stat
+  try
+    if s:StatusExpired(stat.work_tree, stat.reltime) || stat.git !=# s:GitShellCmd()
+      let stat.again = 1
+    endif
+    while !get(stat, 'again') && !has_key(s:stage_queues, stat.index)
+      let stat.pending = 1
+      if !has_key(stat, 'version') && !has_key(s:git_versions, stat.git)
+        let stat.pending += 1
+        let stat.version = s:JobExecute(s:GitCmd() + ['--version'], {}, [''], [function('s:StatusReady'), stat])
+        call add(stat.jobs, stat.version)
+      elseif !has_key(stat, 'status')
+        call s:StatusRetrieve(stat)
+      elseif !has_key(stat, 'diff')
+        call s:StatusProcess(stat)
+      elseif !has_key(stat, 'unpushed') && stat.unpushed_push.exit_status &&
+            \ stat.unpushed_pull.exit_status && !empty(stat.push_remote . stat.fetch_remote)
+        let stat.unpushed = s:QueryLog(stat, [stat.head, '--not', '--remotes'])
+      else
+        unlet stat.pending stat.jobs
+        call s:StatusInWindow(stat.bufnr, 'StatusRender')
+        break
+      endif
+      let stat.pending -= 1
+      if stat.pending
+        return
+      endif
+    endwhile
+  catch
+    call s:StatusError(v:exception)
+    let stat.message = 'Error: ' . substitute(matchstr(v:exception, '^[^\n]*'), '^fugitive: ', '', '')
+    call s:StatusInWindow(stat.bufnr, 'StatusMessage')
+  endtry
+  if getbufvar(stat.bufnr, 'fugitive_loading') is stat
+    call setbufvar(stat.bufnr, 'fugitive_loading', {})
+    try
+      if get(stat, 'again')
+        call s:StatusInWindow(stat.bufnr, 'ReloadStatusBuffer')
+      endif
+    finally
+      call s:StatusActivity(stat.git_dir, -1)
+    endtry
+  endif
 endfunction
 
 function! fugitive#BufReadStatus(cmdbang) abort
-  exe s:VersionCheck()
-  if a:cmdbang
-    unlet! b:fugitive_expanded
+  if exists('b:fugitive_restore')
+    let [lines, view] = remove(b:, 'fugitive_restore')
+    setlocal noreadonly modifiable
+    call setline(1, lines)
+    setlocal nomodified readonly nomodifiable
+    call winrestview(view)
   endif
+  if a:cmdbang
+    let b:fugitive_collapse = 1
+  endif
+  if !empty(get(b:, 'fugitive_loading'))
+    let b:fugitive_loading.again = 1
+    return ''
+  endif
+  let dir = s:Dir()
+  let name = s:Slash(expand('%:p'))
+  let index = fugitive#Find('.git/index', dir)
+  if name !~# '^fugitive:'
+    let index = name
+  elseif len($GIT_INDEX_FILE)
+    let env = {}
+    call s:PrepareEnv(env, dir)
+    let index = get(env, 'GIT_INDEX_FILE', s:GitIndexFileEnv())
+  endif
+  let ctx = {'bufnr': bufnr(''), 'git_dir': dir, 'index': s:cpath(resolve(index)),
+        \ 'cmd': [dir, {'env': {'GIT_INDEX_FILE': FugitiveGitPath(index)}}]}
+  let s:status_buffers[ctx.bufnr] = ctx
   let b:fugitive_type = 'index'
-  let stat = s:StatusRetrieve(bufnr(''))
-  try
-    let b:fugitive_loading = stat
-    doautocmd <nomodeline> BufReadPre
-
-    setlocal readonly nomodifiable noswapfile nomodeline buftype=nowrite
-    call s:MapStatus()
-
-    call s:StatusRender(stat)
-
-    doautocmd <nomodeline> BufReadPost
-    if &bufhidden ==# ''
-      setlocal bufhidden=delete
-    endif
-    if !exists('b:dispatch')
-      let b:dispatch = ':Git fetch --all'
-    endif
+  setlocal readonly nomodifiable noswapfile nomodeline buftype=nowrite
+  if &bufhidden ==# ''
+    setlocal bufhidden=delete
+  endif
+  if !exists('b:dispatch')
+    let b:dispatch = ':Git fetch --all'
+  endif
+  call s:StatusMessage()
+  call s:MapStatus()
+  if &filetype !=# 'fugitive'
     setlocal filetype=fugitive
+  endif
+  return s:StatusRefresh(ctx)
+endfunction
 
-    return s:DoAutocmd('User FugitiveIndex')
+function! s:StatusRefresh(ctx) abort
+  let ctx = a:ctx
+  if has_key(s:stage_queues, ctx.index)
+    return ''
+  endif
+  if !empty(get(b:, 'fugitive_loading'))
+    let b:fugitive_loading.again = 1
+    return ''
+  endif
+  let ctx.reltime = reltime()
+  let stat = extend(copy(ctx), {'work_tree': s:Tree(ctx.git_dir),
+        \ 'git': s:GitShellCmd(), 'pending': 1, 'jobs': []})
+  let b:fugitive_loading = stat
+  try
+    call s:StatusActivity(ctx.git_dir, 1)
+    doautocmd <nomodeline> BufReadPre
   finally
-    call setbufvar(stat.bufnr, 'fugitive_loading', {})
+    call s:StatusReady({}, stat)
   endtry
+  return ''
 endfunction
 
 function! fugitive#FileReadCmd(...) abort
@@ -3796,14 +4038,20 @@ for s:colortype in ['advice', 'branch', 'diff', 'grep', 'interactive', 'pager', 
 endfor
 unlet s:colortype
 function! fugitive#Command(line1, line2, range, bang, mods, arg, ...) abort
-  exe s:VersionCheck()
+  if exists('b:git_dir') && empty(b:git_dir)
+    unlet b:git_dir
+  endif
   let dir = call('s:Dir', a:000)
   if len(dir)
     exe s:DirCheck(dir)
   endif
-  let config = copy(fugitive#Config(dir))
   let curwin = a:arg =~# '^++curwin\>' || !a:line2
   let [args, after] = s:SplitExpandChain(substitute(a:arg, '^++curwin\>\s*', '', ''), s:Tree(dir))
+  " The summary loads its Git version and config in the background.
+  if !empty(args)
+    exe s:VersionCheck()
+    let config = copy(fugitive#Config(dir))
+  endif
   let flags = []
   let pager = -1
   let explicit_pathspec_option = 0
@@ -3862,11 +4110,11 @@ function! fugitive#Command(line1, line2, range, bang, mods, arg, ...) abort
     endif
     let i += 1
   endwhile
-  let options = {'git': s:UserCommandList(), 'git_dir': s:GitDir(dir), 'flags': flags, 'curwin': curwin}
   if empty(args) && pager is# -1
-    let cmd = s:StatusCommand(a:line1, a:line2, a:range, curwin ? 0 : a:line2, a:bang, a:mods, '', '', [], options)
+    let cmd = s:StatusCommand(a:line1, a:line2, a:range, curwin ? 0 : a:line2, a:bang, a:mods, '', '', [], dir)
     return (empty(cmd) ? 'exe' : cmd) . after
   endif
+  let options = {'git': s:UserCommandList(), 'git_dir': s:GitDir(dir), 'flags': flags, 'curwin': curwin}
   let name = substitute(get(args, 0, ''), '\%(^\|-\)\(\l\)', '\u\1', 'g')
   if pager is# -1 && name =~# '^\a\+$' && exists('*s:' . name . 'Subcommand') && get(args, 1, '') !=# '--help'
     try
@@ -4214,7 +4462,6 @@ function! s:StatusCommand(line1, line2, range, count, bang, mods, reg, arg, args
             exe winnr . 'wincmd w'
           endif
           let w:fugitive_status = dir
-          1
           return ''
         endif
       endfor
@@ -4258,12 +4505,44 @@ function! s:StageJump(offset, section, ...) abort
   return ''
 endfunction
 
-function! s:StageSeek(info, fallback) abort
+function! s:StageSeek(info, fallback, lines) abort
   let info = a:info
   if empty(info.heading)
     return a:fallback
   endif
   let line = search('^' . escape(info.heading, '^$.*[]~\') . ' (\d\++\=)$', 'wn')
+  if len(info.filename)
+    " Seek within the same section.  A partially staged file can occur twice.
+    let status = get(s:StatusSectionFile(info.heading, info.filename), 'status', info.status)
+    let row = index(a:lines, status . ' ' . info.filename, line)
+    let end = index(a:lines, '', line)
+    if !line || row < 0 || (end >= 0 && row >= end)
+      return min([a:fallback, line('$')])
+    endif
+    let line = row + 1
+    if info.offset < 0
+      return line
+    endif
+    if getline(line+1) !~# '^@'
+      exe s:StageInline('show', line)
+    endif
+    if getline(line+1) !~# '^@'
+      return line
+    endif
+    let type = info.sigil ==# '-' ? '-' : '+'
+    let offset = -1
+    while offset < info.offset
+      let line += 1
+      if getline(line) =~# '^@'
+        let offset = +matchstr(getline(line), type . '\zs\d\+') - 1
+      elseif getline(line) =~# '^[ ' . type . ']'
+        let offset += 1
+      elseif getline(line) !~# '^[ @\+-]'
+        return line - 1
+      endif
+    endwhile
+    return line
+  endif
   if !line
     for section in get({'Staged': ['Unstaged', 'Untracked'], 'Unstaged': ['Untracked', 'Staged'], 'Untracked': ['Unstaged', 'Staged']}, info.section, [])
       let line = search('^' . section, 'wn')
@@ -4273,37 +4552,11 @@ function! s:StageSeek(info, fallback) abort
     endfor
     return 1
   endif
+  if !info.index
+    return line
+  endif
   let i = 0
   while len(getline(line))
-    let filename = matchstr(getline(line), '^[A-Z?] \zs.*')
-    if len(filename) &&
-          \ ((info.filename[-1:-1] ==# '/' && filename[0 : len(info.filename) - 1] ==# info.filename) ||
-          \ (filename[-1:-1] ==# '/' && filename ==# info.filename[0 : len(filename) - 1]) ||
-          \ filename ==# info.filename)
-      if info.offset < 0
-        return line
-      else
-        if getline(line+1) !~# '^@'
-          exe s:StageInline('show', line)
-        endif
-        if getline(line+1) !~# '^@'
-          return line
-        endif
-        let type = info.sigil ==# '-' ? '-' : '+'
-        let offset = -1
-        while offset < info.offset
-          let line += 1
-          if getline(line) =~# '^@'
-            let offset = +matchstr(getline(line), type . '\zs\d\+') - 1
-          elseif getline(line) =~# '^[ ' . type . ']'
-            let offset += 1
-          elseif getline(line) !~# '^[ @\+-]'
-            return line - 1
-          endif
-        endwhile
-        return line
-      endif
-    endif
     let commit = matchstr(getline(line), '^\%(\%(\x\x\x\)\@!\l\+\s\+\)\=\zs[0-9a-f]\+')
     if len(commit) && commit ==# info.commit
       return line
@@ -4339,14 +4592,10 @@ function! s:DoAutocmdChanged(dir) abort
 endfunction
 
 function! s:ReloadStatusBuffer() abort
-  if get(b:, 'fugitive_type', '') !=# 'index' || !empty(get(b:, 'fugitive_loading'))
+  if get(b:, 'fugitive_type', '') !=# 'index' || !has_key(s:status_buffers, bufnr(''))
     return ''
   endif
-  let original_lnum = line('.')
-  let info = s:StageInfo(original_lnum)
-  exe fugitive#BufReadStatus(0)
-  call setpos('.', [0, s:StageSeek(info, original_lnum), 1, 0])
-  return ''
+  return s:StatusRefresh(s:status_buffers[bufnr('')])
 endfunction
 
 function! s:ReloadStatus() abort
@@ -4377,18 +4626,18 @@ function! s:ExpireStatus(bufnr) abort
   return ''
 endfunction
 
-function! s:ReloadWinStatus(...) abort
-  if get(b:, 'fugitive_type', '') !=# 'index' || !empty(get(b:, 'fugitive_loading')) || &modified
+function! s:StatusExpired(tree, t) abort
+  return empty(a:t) || reltimestr(reltime(s:last_time, a:t)) =~# '-\|\d\{10\}\.' ||
+        \ reltimestr(reltime(get(s:last_times, a:tree . '/', a:t), a:t)) =~# '-\|\d\{10\}\.'
+endfunction
+
+function! s:ReloadWinStatus() abort
+  if get(b:, 'fugitive_type', '') !=# 'index' || &modified
     return
   endif
-  if !exists('b:fugitive_status.reltime')
-    exe call('s:ReloadStatusBuffer', a:000)
-    return
-  endif
-  let t = b:fugitive_status.reltime
-  if reltimestr(reltime(s:last_time, t)) =~# '-\|\d\{10\}\.' ||
-        \ reltimestr(reltime(get(s:last_times, s:Tree() . '/', t), t)) =~# '-\|\d\{10\}\.'
-    exe call('s:ReloadStatusBuffer', a:000)
+  let t = get(get(s:status_buffers, bufnr(''), {}), 'reltime', [])
+  if s:StatusExpired(s:Tree(), t)
+    call s:ReloadStatusBuffer()
   endif
 endfunction
 
@@ -4402,24 +4651,11 @@ function! s:ReloadTabStatus() abort
     endif
   endif
   let t:fugitive_reloaded_at = reltime()
-  let winnr = 1
-  while winnr <= winnr('$')
-    if getbufvar(winbufnr(winnr), 'fugitive_type') ==# 'index'
-      if winnr != winnr()
-        execute 'noautocmd' winnr.'wincmd w'
-        let restorewinnr = 1
-      endif
-      try
-        call s:ReloadWinStatus()
-      finally
-        if exists('restorewinnr')
-          unlet restorewinnr
-          noautocmd wincmd p
-        endif
-      endtry
+  for bufnr in s:Uniq(tabpagebuflist())
+    if has_key(s:status_buffers, bufnr)
+      call s:StatusInWindow(bufnr, 'ReloadWinStatus')
     endif
-    let winnr += 1
-  endwhile
+  endfor
 endfunction
 
 function! fugitive#DidChange(...) abort
@@ -4448,6 +4684,8 @@ endfunction
 
 augroup fugitive_status
   autocmd!
+  autocmd BufUnload index,index.lock,fugitive://*// call s:StatusUnload(+expand('<abuf>'))
+  autocmd BufDelete,BufWipeout * call s:StatusDelete(+expand('<abuf>'))
   autocmd BufWritePost         * call fugitive#DidChange(+expand('<abuf>'), 0)
   autocmd User FileChmodPost,FileUnlinkPost call fugitive#DidChange(+expand('<abuf>'), 0)
   autocmd ShellCmdPost,ShellFilterPost * nested call fugitive#DidChange(0)
@@ -4475,6 +4713,19 @@ function! s:StatusSectionFile(heading, filename) abort
   return get(get(get(get(b:, 'fugitive_status', {}), 'files', {}), a:heading, {}), a:filename, {})
 endfunction
 
+" Use the editor's search for long sections instead of walking every line
+" in Vim script.  Only the commit sections need a positional fallback.
+function! s:StageHeading(lnum) abort
+  let view = winsaveview()
+  try
+    call cursor(a:lnum, 1)
+    let row = search('^\%(\u\l\+.* (\d\++\=)\)\=$', 'bcnW')
+    return [matchstr(getline(row), '^\u\l\+.\{-\}\ze (\d\++\=)$'), a:lnum - row]
+  finally
+    call winrestview(view)
+  endtry
+endfunction
+
 function! s:StageInfo(...) abort
   let lnum = a:0 ? a:1 : line('.')
   let sigil = matchstr(getline(lnum), '^[ @\+-]')
@@ -4486,16 +4737,7 @@ function! s:StageInfo(...) abort
       let lnum -= 1
     endwhile
   endif
-  let slnum = lnum + 1
-  let heading = ''
-  let index = 0
-  while len(getline(slnum - 1)) && empty(heading)
-    let slnum -= 1
-    let heading = matchstr(getline(slnum), '^\u\l\+.\{-\}\ze (\d\++\=)$')
-    if empty(heading) && getline(slnum) !~# '^[ @\+-]'
-      let index += 1
-    endif
-  endwhile
+  let [heading, index] = s:StageHeading(lnum)
   let text = matchstr(getline(lnum), '^[A-Z?] \zs.*')
   let file = s:StatusSectionFile(heading, text)
   let relative = get(file, 'relative', len(text) ? [text] : [])
@@ -4541,16 +4783,10 @@ function! s:Selection(arg1, ...) abort
   while getline(flnum) =~# '^[ @\+-]'
     let flnum -= 1
   endwhile
-  let slnum = flnum + 1
-  let heading = ''
-  let index = 0
-  while empty(heading)
-    let slnum -= 1
-    let heading = matchstr(getline(slnum), '^\u\l\+.\{-\}\ze (\d\++\=)$')
-    if empty(heading) && getline(slnum) !~# '^[ @\+-]'
-      let index += 1
-    endif
-  endwhile
+  let [heading, index] = s:StageHeading(flnum)
+  if empty(heading)
+    return []
+  endif
   let results = []
   let template = {
         \ 'heading': heading,
@@ -4632,18 +4868,17 @@ endfunction
 
 function! s:Do(action, visual) abort
   let line = getline('.')
-  let reload = 0
   if !a:visual && !v:count && line =~# '^[A-Z][a-z]'
     let header = matchstr(line, '^\S\+\ze:')
     if len(header) && exists('*s:Do' . a:action . header . 'Header')
-      let reload = s:Do{a:action}{header}Header(matchstr(line, ': \zs.*')) > 0
+      call s:Do{a:action}{header}Header(matchstr(line, ': \zs.*'))
     else
       let section = matchstr(line, '^\S\+')
       if exists('*s:Do' . a:action . section . 'Heading')
-        let reload = s:Do{a:action}{section}Heading(line) > 0
+        call s:Do{a:action}{section}Heading(line)
       endif
     endif
-    return reload ? s:ReloadStatus() : ''
+    return ''
   endif
   let selection = s:Selection(a:visual ? 'v' : 'n')
   if empty(selection)
@@ -4651,7 +4886,6 @@ function! s:Do(action, visual) abort
   endif
   call filter(selection, 'v:val.section ==# selection[0].section')
   let status = 0
-  let err = ''
   try
     for record in selection
       if exists('*s:Do' . a:action . record.section)
@@ -4662,21 +4896,13 @@ function! s:Do(action, visual) abort
       if !status
         return ''
       endif
-      let reload = reload || (status > 0)
     endfor
     if status < 0
       execute record.lnum + 1
-    endif
-    let success = 1
-  catch /^fugitive:/
-    return 'echoerr ' . string(v:exception)
-  finally
-    if reload
-      execute s:ReloadStatus()
-    endif
-    if exists('success')
       call s:StageReveal()
     endif
+  catch /^fugitive:/
+    return 'echoerr ' . string(v:exception)
   endtry
   return ''
 endfunction
@@ -4887,7 +5113,7 @@ function! s:StageInlineGetDiff(diff_section, info) abort
   else
     let diff_header = 'diff --git ' . s:Quote(a:info.relative[-1]) . ' ' . s:Quote(a:info.relative[0])
   endif
-  let stdout = fugitive#Wait(a:diff_section).stdout
+  let stdout = a:diff_section.stdout
   let start = index(stdout, diff_header)
   if start == -1
     return [[], -1]
@@ -5049,7 +5275,7 @@ function! s:StageApply(info, reverse, extra) abort
   endif
   let i = b:fugitive_expanded[info.section][info.filename][0]
   let head = []
-  let diff_lines = fugitive#Wait(b:fugitive_status.diff[info.section]).stdout
+  let diff_lines = b:fugitive_status.diff[info.section].stdout
   while get(diff_lines, i, '@') !~# '^@'
     let line = diff_lines[i]
     if line ==# '--- /dev/null'
@@ -5060,13 +5286,13 @@ function! s:StageApply(info, reverse, extra) abort
     let i += 1
   endwhile
   call extend(lines, head, 'keep')
-  let temp = tempname()
-  call writefile(lines, temp)
   if a:reverse
     call add(cmd, '--reverse')
   endif
-  call extend(cmd, ['--', temp])
-  let output = s:ChompStderr(cmd)
+  if index(a:extra, '--cached') >= 0
+    return s:StageWrite(cmd, lines + [''])
+  endif
+  let output = s:ChompStderr(cmd, {'stdin': lines + ['']})
   if empty(output)
     return 1
   endif
@@ -5257,9 +5483,59 @@ function! s:DoUnstageUnpushed(record) abort
   call feedkeys(':Git -c sequence.editor=true rebase --interactive --autosquash ' . a:record.commit . '^')
 endfunction
 
-function! s:DoToggleStagedHeading(...) abort
-  call s:TreeChomp('reset', '-q')
+" Capture the target and the patch before returning control to the user.
+" In particular, no completion callback reads the current selection or cwd.
+function! s:StageWrite(args, ...) abort
+  if !exists('b:fugitive_status')
+    return 0
+  endif
+  let ctx = s:status_buffers[bufnr('')]
+  let job = ctx.cmd + ['--literal-pathspecs'] + a:args
+  let item = [job, {'stdin': a:0 ? a:1 : ['']}]
+  if has_key(s:stage_queues, ctx.index)
+    call add(s:stage_queues[ctx.index].items, item)
+  else
+    let queue = {'git_dir': ctx.git_dir, 'index': ctx.index, 'items': [item]}
+    let s:stage_queues[ctx.index] = queue
+    call s:StatusActivity(ctx.git_dir, 1)
+    call s:StageNext({}, queue)
+  endif
   return 1
+endfunction
+
+function! s:StageNext(result, queue) abort
+  let queue = a:queue
+  if get(a:result, 'exit_status')
+    let message = s:JoinChomp(a:result.stderr)
+    call s:StatusError(empty(message) ? 'git ' . a:result.args[0] . ' failed' : message)
+  endif
+  while !empty(queue.items)
+    let [cmd, input] = remove(queue.items, 0)
+    try
+      call fugitive#Execute(cmd, input, function('s:StageNext'), queue)
+      return
+    catch
+      call s:StatusError(v:exception)
+    endtry
+  endwhile
+
+  " Hand off to the refresh before dropping the queue's busy count.
+  call remove(s:stage_queues, queue.index)
+  try
+    call s:ExpireStatus(queue.git_dir)
+    for ctx in values(s:status_buffers)
+      if ctx.index ==# queue.index
+        call s:StatusInWindow(ctx.bufnr, 'ReloadStatusBuffer')
+      endif
+    endfor
+    call s:DoAutocmdChanged(queue.git_dir)
+  finally
+    call s:StatusActivity(queue.git_dir, -1)
+  endtry
+endfunction
+
+function! s:DoToggleStagedHeading(...) abort
+  return s:StageWrite(['reset', '-q'])
 endfunction
 
 function! s:DoUnstageStagedHeading(heading) abort
@@ -5267,8 +5543,7 @@ function! s:DoUnstageStagedHeading(heading) abort
 endfunction
 
 function! s:DoToggleUnstagedHeading(...) abort
-  call s:TreeChomp('add', '-u')
-  return 1
+  return s:StageWrite(['add', '-u'])
 endfunction
 
 function! s:DoStageUnstagedHeading(heading) abort
@@ -5276,8 +5551,7 @@ function! s:DoStageUnstagedHeading(heading) abort
 endfunction
 
 function! s:DoToggleUntrackedHeading(...) abort
-  call s:TreeChomp('add', '.')
-  return 1
+  return s:StageWrite(['add', '.'])
 endfunction
 
 function! s:DoStageUntrackedHeading(heading) abort
@@ -5288,8 +5562,7 @@ function! s:DoToggleStaged(record) abort
   if a:record.patch
     return s:StageApply(a:record, 1, ['--cached'])
   else
-    call s:TreeChomp(['reset', '-q', '--'] + a:record.paths)
-    return 1
+    return s:StageWrite(['reset', '-q', '--'] + a:record.relative)
   endif
 endfunction
 
@@ -5301,8 +5574,7 @@ function! s:DoToggleUnstaged(record) abort
   if a:record.patch
     return s:StageApply(a:record, 0, ['--cached'])
   else
-    call s:TreeChomp(['add', '-A', '--'] + a:record.paths)
-    return 1
+    return s:StageWrite(['add', '-A', '--'] + a:record.relative)
   endif
 endfunction
 
@@ -5312,16 +5584,14 @@ endfunction
 
 function! s:DoUnstageUnstaged(record) abort
   if a:record.status ==# 'A'
-    call s:TreeChomp(['reset', '-q', '--'] + a:record.paths)
-    return 1
+    return s:StageWrite(['reset', '-q', '--'] + a:record.relative)
   else
     return -1
   endif
 endfunction
 
 function! s:DoToggleUntracked(record) abort
-  call s:TreeChomp(['add', '--'] + a:record.paths)
-  return 1
+  return s:StageWrite(['add', '--'] + a:record.relative)
 endfunction
 
 function! s:DoStageUntracked(record) abort
@@ -5359,14 +5629,17 @@ function! s:StagePatch(lnum1, lnum2, ...) abort
     if info.section ==# 'Staged'
       let reset += info.relative
     elseif info.section ==# 'Untracked'
-      let intend += info.paths
+      let intend += info.relative
     elseif info.status !~# '^D'
       let add += info.relative
     endif
   endfor
   try
     if !empty(intend)
-      call s:TreeChomp(['add', '--intent-to-add', '--'] + intend)
+      call s:StageWrite(['add', '--intent-to-add', '--'] + intend)
+      if empty(add) && empty(reset)
+        return ''
+      endif
     endif
     if !empty(add)
       execute "tab Git add --patch -- ".join(map(add,'fnameescape(v:val)'))
@@ -5385,10 +5658,21 @@ endfunction
 function! s:CommitInteractive(line1, line2, range, bang, mods, options, patch) abort
   let status = s:StatusCommand(a:line1, a:line2, a:range, get(a:options, 'curwin') && a:line2 < 0 ? 0 : a:line2, a:bang, a:mods, '', '', [], a:options)
   let status = len(status) ? status . '|' : ''
+  return status . 'call ' . expand('<SID>') . 'CommitSelection(' . a:patch . ')'
+endfunction
+
+function! s:CommitSelection(patch) abort
+  if !empty(get(b:, 'fugitive_loading')) && b:fugitive_loading isnot get(b:, 'fugitive_status', {})
+    let b:fugitive_commit_interactive = a:patch
+    return
+  endif
   if a:patch
-    return status . 'if search("^Unstaged")|exe "normal >"|exe "+"|endif'
-  else
-    return status . 'if search("^Untracked\\|^Unstaged")|exe "+"|endif'
+    if search('^Unstaged')
+      normal >
+      +
+    endif
+  elseif search('^Untracked\|^Unstaged')
+    +
   endif
 endfunction
 
