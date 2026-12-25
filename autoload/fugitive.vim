@@ -3063,20 +3063,10 @@ function! s:StatusRender(...) abort
     return
   endif
 
-  let moved = 0
+  let previous = get(b:, 'fugitive_status', {})
+  let position = empty(previous) ? get(cache, 'position', {}) : s:StatusPosition()
+  let moved = has_key(previous, 'restore') && position isnot previous.restore
   try
-    if exists('b:fugitive_status')
-      let view = winsaveview()
-      let info = s:StageInfo(view.lnum)
-      let moved = has_key(b:fugitive_status, 'cached_cursor') &&
-            \ b:fugitive_status.cached_cursor !=# getpos('.')[1:2]
-      if get(b:, 'fugitive_collapse')
-        let info.offset = -1
-      endif
-    elseif has_key(cache, 'view')
-      let view = copy(cache.view)
-      let info = cache.info
-    endif
     setlocal noreadonly modifiable
     if len(stat.lines) < line('$')
       silent keepjumps execute (len(stat.lines)+1) . ',$delete_'
@@ -3089,13 +3079,17 @@ function! s:StatusRender(...) abort
   finally
     setlocal nomodified readonly nomodifiable
   endtry
-  if exists('view')
-    let view.lnum = s:StageSeek(info, view.lnum, stat.lines)
+  if !empty(position)
+    let view = copy(position.view)
+    let view.lnum = s:StageSeek(position.info, view.lnum, stat.lines)
     call winrestview(view)
+    if cached
+      let stat.restore = position
+      let stat.cached_view = winsaveview()
+    endif
   endif
   " Showing a cached snapshot does not complete the new read.
   if cached
-    let stat.cached_cursor = getpos('.')[1:2]
     return
   endif
   doautocmd <nomodeline> BufReadPost
@@ -3187,6 +3181,28 @@ function! s:StatusInWindow(bufnr, func) abort
   return 1
 endfunction
 
+function! s:StatusAtCachedCursor() abort
+  let cached = get(get(b:, 'fugitive_status', {}), 'cached_view', {})
+  return !empty(cached) && cached.lnum == line('.') && cached.col == col('.') - 1
+endfunction
+
+function! s:StatusPosition() abort
+  let stat = b:fugitive_status
+  let view = winsaveview()
+  " A cached fallback row may belong to a different file.  Keep the original
+  " selection until the fresh read unless the user navigated or changed hunks.
+  if s:StatusAtCachedCursor() && stat.cached_view.topline == view.topline &&
+        \ stat.cached_view.leftcol == view.leftcol &&
+        \ line('$') == len(stat.lines) && !get(b:, 'fugitive_collapse')
+    return stat.restore
+  endif
+  let info = s:StageInfo(view.lnum)
+  if get(b:, 'fugitive_collapse')
+    let info.offset = -1
+  endif
+  return {'view': view, 'info': info}
+endfunction
+
 function! s:StatusLeave() abort
   let ctx = s:status_buffers[bufnr('')]
   let ctx.reltime = []
@@ -3195,8 +3211,7 @@ function! s:StatusLeave() abort
   endif
   let stat = b:fugitive_status
   let cache = s:status_cache[ctx.key]
-  let cache.view = winsaveview()
-  let cache.info = s:StageInfo(cache.view.lnum)
+  let cache.position = s:StatusPosition()
   " Inline diffs can change after the last Git read.  Never replace a
   " newer snapshot with an older view of the same index.
   if b:changedtick != stat.tick && has_key(cache, 'status') && cache.status.reltime is stat.reltime
@@ -4830,6 +4845,11 @@ endfunction
 
 augroup fugitive_status
   autocmd!
+  " Opening a split can reset the scroll position after BufReadCmd.
+  autocmd BufWinEnter index,index.lock,fugitive://*//
+        \ if s:StatusAtCachedCursor() |
+        \   call winrestview(b:fugitive_status.cached_view) |
+        \ endif
   autocmd BufWinLeave index,index.lock,fugitive://*//
         \ if has_key(s:status_buffers, +expand('<abuf>')) |
         \   call s:StatusInWindow(+expand('<abuf>'), 'StatusLeave') |

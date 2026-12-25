@@ -33,6 +33,14 @@ that are part of Git repositories).
                         each Git directory and index.  Use |User_FugitiveIndex|
                         to act on the newly read list.
 
+                        Reopening restores the cursor and expanded diffs.
+                        The cursor follows a file within its original section.
+                        If the file moves to another section or disappears,
+                        the cursor stays on the previous row, or the last
+                        row if the list is shorter.  Moving the cursor while
+                        Git is running takes precedence over the saved
+                        position.
+
                                              *g:fugitive_status_cache_interval*
                         On editors with timers and job support, Fugitive
                         refreshes local status once a minute after the first
